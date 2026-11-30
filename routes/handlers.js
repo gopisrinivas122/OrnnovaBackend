@@ -1328,7 +1328,7 @@ app.get('/viewactions/:id/:userid', async (req, res) => {
     }
 });
 
-app.delete('/api/candidates/:id', async (req, res) => {
+app.delete('/api/candidates/:id', authorizeRoles('Admin', 'HR', 'TeamLead'), async (req, res) => {
     try {
         const candidateId = req.params.id;
 
