@@ -1,5 +1,4 @@
 const NewUser = require('../models/User');
-const { isAdminOrHrRole } = require('../utils/constants');
 const { isActiveUser } = require('../utils/userStatus');
 const {
   getCreatedBy,
@@ -22,7 +21,7 @@ async function canUserManageUploadStatus(actor, requirement, targetUserId) {
     return false;
   }
 
-  if (isAdminOrHrRole(actor.UserType)) {
+  if (actor.UserType === 'Admin') {
     return true;
   }
 
