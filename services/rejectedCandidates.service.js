@@ -1,9 +1,5 @@
 const NewUser = require('../models/User');
 const {
-  findRequirementByKey,
-  resolveTeamLeadRequirementAccess,
-} = require('../utils/teamLeadProfileAccess');
-const {
   isUploadedCandidate,
   getLatestStatus,
   isRejectedStatus,
@@ -50,8 +46,10 @@ function candidateMatchesScope(candidate, docRecruiterId, scope) {
   }
 
   if (scope.userType === 'TeamLead') {
-    if (scope.accessLevel === 'full') return true;
-    const allowedIds = new Set([String(scope.userId)]);
+    const allowedIds = new Set([
+      String(scope.userId),
+      ...(scope.teamIds || []).map(String),
+    ]);
     return [...candidateRecruiterIds, ...docRecruiterIds].some((id) => allowedIds.has(String(id)));
   }
 
@@ -116,7 +114,7 @@ function buildRejectedCandidateRow(entry, recruiterMap, users) {
   };
 }
 
-async function buildRejectedCandidatesScope(userId, candidateDocs = []) {
+async function buildRejectedCandidatesScope(userId) {
   if (!userId) {
     return { userType: 'Admin', userId: '', teamIds: [] };
   }
@@ -133,13 +131,10 @@ async function buildRejectedCandidatesScope(userId, candidateDocs = []) {
   }
 
   if (user.UserType === 'TeamLead') {
-    const requirement = await findRequirementByKey(candidateDocs[0]?.reqId);
-    const { level } = await resolveTeamLeadRequirementAccess(user, requirement);
     return {
       userType: 'TeamLead',
       userId: user._id.toString(),
-      teamIds: [],
-      accessLevel: level === 'full' ? 'full' : 'own',
+      teamIds: (user.Team || []).map(String),
     };
   }
 
@@ -151,7 +146,7 @@ async function buildRejectedCandidatesScope(userId, candidateDocs = []) {
 }
 
 async function getRejectedCandidatesReport(candidateDocs = [], userId = null) {
-  const scope = await buildRejectedCandidatesScope(userId, candidateDocs);
+  const scope = await buildRejectedCandidatesScope(userId);
   const rejectedEntries = collectRejectedCandidates(candidateDocs, scope);
 
   const recruiterIds = new Set();

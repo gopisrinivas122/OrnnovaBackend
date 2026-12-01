@@ -1,9 +1,7 @@
-const { isAdminOrHrRole } = require('./constants');
-
 const PRIORITY_VALUES = [1, 2, 3, 4, 5];
 
 function canManageRequirementPriority(user) {
-  return isAdminOrHrRole(user?.UserType);
+  return user?.UserType === 'Admin';
 }
 
 function normalizeRequirementPriority(priority) {
