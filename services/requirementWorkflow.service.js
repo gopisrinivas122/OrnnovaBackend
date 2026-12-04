@@ -7,7 +7,9 @@ const {
   getProfileUploadEnabled,
   sanitizeUserUploadSettings,
 } = require('../utils/requirementUploadSettings.util');
-const { isPositionLimitReached } = require('./requirementPositionLimit.service');
+const { getPositionLimit, isPositionLimitReached } = require('./requirementPositionLimit.service');
+const { getLatestStatus } = require('../utils/candidateStatusMap');
+const { buildCandidateReqIdValues } = require('../utils/requirementCandidateCounts');
 const { isRequirementExcludedForUser } = require('../utils/teamLeadRequirements');
 const logger = require('../utils/logger');
 const {
@@ -123,6 +125,104 @@ function getClaimStatus(requirement) {
   return hasAnyClaim ? CLAIM_STATUS.CLAIMED : CLAIM_STATUS.ASSIGNED;
 }
 
+const WORKFLOW_STATS_CANDIDATE_FIELDS = 'reqId recruiterId candidates._id candidates.Status.Status';
+
+function docIncludesRecruiter(doc, userId) {
+  const uid = normalizeId(userId);
+  if (!uid) return false;
+  const raw = doc?.recruiterId;
+  const ids = Array.isArray(raw) ? raw : [raw];
+  return ids.some((id) => normalizeId(id) === uid);
+}
+
+function countCandidatesInDocs(docs = []) {
+  return docs.reduce(
+    (total, doc) => total + (Array.isArray(doc.candidates) ? doc.candidates.length : 0),
+    0,
+  );
+}
+
+function countJoinedCandidatesInDocs(docs = []) {
+  let joinedCount = 0;
+  docs.forEach((doc) => {
+    (doc.candidates || []).forEach((candidate) => {
+      if (getLatestStatus(candidate) === 'Joined') joinedCount += 1;
+    });
+  });
+  return joinedCount;
+}
+
+function indexDocsByReqId(candidateDocs = []) {
+  const index = new Map();
+  candidateDocs.forEach((doc) => {
+    const key = normalizeId(doc?.reqId);
+    if (!key) return;
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(doc);
+  });
+  return index;
+}
+
+function docsForReqIds(index, reqIds = []) {
+  const seen = new Set();
+  const docs = [];
+  reqIds.forEach((reqId) => {
+    (index.get(normalizeId(reqId)) || []).forEach((doc) => {
+      const marker = doc?._id != null ? String(doc._id) : docs.length;
+      if (seen.has(marker)) return;
+      seen.add(marker);
+      docs.push(doc);
+    });
+  });
+  return docs;
+}
+
+function summarizeRequirementWorkflowStats(requirements = [], candidateDocs = [], userId = '') {
+  const index = indexDocsByReqId(candidateDocs);
+  const stats = new Map();
+  const uid = normalizeId(userId);
+
+  requirements.forEach((requirement) => {
+    const reqId = normalizeId(requirement?._id);
+    if (!reqId) return;
+
+    const exactDocs = docsForReqIds(index, [reqId]);
+    const joinedDocs = docsForReqIds(index, buildCandidateReqIdValues(reqId, requirement));
+    const countedDocs = uid
+      ? exactDocs.filter((doc) => docIncludesRecruiter(doc, uid))
+      : exactDocs;
+    const joinedCount = countJoinedCandidatesInDocs(joinedDocs);
+
+    stats.set(reqId, {
+      candidateCount: countCandidatesInDocs(countedDocs),
+      totalCandidateCount: countCandidatesInDocs(exactDocs),
+      joinedCount,
+      positionLimitReached: uid ? joinedCount >= getPositionLimit(requirement) : false,
+    });
+  });
+
+  return stats;
+}
+
+async function loadRequirementWorkflowStats(requirements = [], userId = '') {
+  if (!requirements.length) return new Map();
+
+  const reqIdValues = new Set();
+  requirements.forEach((requirement) => {
+    buildCandidateReqIdValues(requirement?._id, requirement).forEach((value) => {
+      if (value) reqIdValues.add(value);
+    });
+  });
+
+  if (!reqIdValues.size) return summarizeRequirementWorkflowStats(requirements, [], userId);
+
+  const docs = await CandidateModel.find({ reqId: { $in: [...reqIdValues] } })
+    .select(WORKFLOW_STATS_CANDIDATE_FIELDS)
+    .lean();
+
+  return summarizeRequirementWorkflowStats(requirements, docs, userId);
+}
+
 async function getCandidateCountForUserOnRequirement(reqId, userId) {
   if (!reqId || !userId) return 0;
 
@@ -209,14 +309,16 @@ async function canUserClaimRequirement(user, requirement) {
   return false;
 }
 
-async function canUserUnclaimRequirement(user, requirement) {
+async function canUserUnclaimRequirement(user, requirement, options = {}) {
   if (!user || !requirement) return false;
   if (user.UserType === 'Admin') return false;
 
   const userId = user._id.toString();
   if (!hasUserClaimed(requirement, userId)) return false;
 
-  const candidateCount = await getCandidateCountForUserOnRequirement(requirement._id, userId);
+  const candidateCount = options.candidateCount != null
+    ? options.candidateCount
+    : await getCandidateCountForUserOnRequirement(requirement._id, userId);
   return candidateCount === 0;
 }
 
@@ -235,14 +337,17 @@ async function canUserAssignRequirement(user, requirement) {
   return false;
 }
 
-async function canUserUploadToRequirement(user, requirement) {
+async function canUserUploadToRequirement(user, requirement, options = {}) {
   if (!user || !requirement || !isActiveUser(user)) return false;
   if (user.UserType === 'Admin') return false;
 
   const userId = user._id.toString();
   if (!hasUserClaimed(requirement, userId)) return false;
   if (!getManualProfileUploadEnabled(requirement, userId)) return false;
-  if (await isPositionLimitReached(requirement)) return false;
+  const limitReached = options.positionLimitReached != null
+    ? Boolean(options.positionLimitReached)
+    : await isPositionLimitReached(requirement);
+  if (limitReached) return false;
   return true;
 }
 
@@ -261,9 +366,24 @@ async function enrichRequirementWorkflow(requirement, user, options = {}) {
   const userId = user?._id?.toString() || '';
   const currentClaim = userId ? getUserClaim(plain, userId) : getCurrentClaim(plain);
   const claimStatus = getClaimStatus(plain);
-  const candidateCount = userId
-    ? await getCandidateCountForUserOnRequirement(plain._id, userId)
-    : await getTotalCandidateCountForRequirement(plain._id);
+
+  let candidateCount = options.candidateCount;
+  let positionLimitReached = options.positionLimitReached;
+  if (candidateCount == null || (userId && positionLimitReached == null)) {
+    const [counted, limited] = await Promise.all([
+      candidateCount != null
+        ? candidateCount
+        : userId
+          ? getCandidateCountForUserOnRequirement(plain._id, userId)
+          : getTotalCandidateCountForRequirement(plain._id),
+      userId && positionLimitReached == null
+        ? isPositionLimitReached(plain)
+        : false,
+    ]);
+    if (candidateCount == null) candidateCount = counted;
+    if (userId && positionLimitReached == null) positionLimitReached = limited;
+  }
+  if (!userId) positionLimitReached = false;
 
   const [
     canClaim,
@@ -274,8 +394,8 @@ async function enrichRequirementWorkflow(requirement, user, options = {}) {
   ] = user
     ? await Promise.all([
       canUserClaimRequirement(user, plain),
-      canUserUnclaimRequirement(user, plain),
-      canUserUploadToRequirement(user, plain),
+      canUserUnclaimRequirement(user, plain, { candidateCount }),
+      canUserUploadToRequirement(user, plain, { positionLimitReached }),
       canUserEditRequirement(user, plain),
       canUserAssignRequirement(user, plain),
     ])
@@ -285,7 +405,6 @@ async function enrichRequirementWorkflow(requirement, user, options = {}) {
   const claimedAt = currentClaim?.claimedDate || plain.claimedAt || null;
   const hasClaimed = userId ? hasUserClaimed(plain, userId) : false;
   const manualProfileUploadEnabled = userId ? getManualProfileUploadEnabled(plain, userId) : true;
-  const positionLimitReached = userId ? await isPositionLimitReached(plain) : false;
   const uploadStopped = hasClaimed && !manualProfileUploadEnabled;
 
   return {
@@ -321,8 +440,21 @@ async function enrichRequirementWorkflow(requirement, user, options = {}) {
 }
 
 async function enrichRequirementsWorkflow(requirements, user) {
+  const list = requirements || [];
+  const userId = user?._id ? user._id.toString() : '';
+  const stats = await loadRequirementWorkflowStats(list, userId);
   const enriched = await Promise.all(
-    (requirements || []).map((req) => enrichRequirementWorkflow(req, user))
+    list.map((req) => {
+      const stat = stats.get(normalizeId(req?._id)) || {
+        candidateCount: 0,
+        totalCandidateCount: 0,
+        positionLimitReached: false,
+      };
+      return enrichRequirementWorkflow(req, user, {
+        candidateCount: userId ? stat.candidateCount : stat.totalCandidateCount,
+        positionLimitReached: stat.positionLimitReached,
+      });
+    })
   );
 
   if (!enriched.length) return enriched;
@@ -520,6 +652,8 @@ module.exports = {
   getClaimStatus,
   getCandidateCountForUserOnRequirement,
   getTotalCandidateCountForRequirement,
+  summarizeRequirementWorkflowStats,
+  loadRequirementWorkflowStats,
   isUserAssignedToRequirement,
   canUserViewRequirement,
   canUserEditRequirement,

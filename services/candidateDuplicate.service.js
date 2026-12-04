@@ -16,25 +16,29 @@ async function resolveClientId({ clientId, reqId }) {
   return requirement?.clientId?.toString() || null;
 }
 
-async function checkDuplicateCandidate({ email, mobileNumber, clientId, reqId, excludeCandidateId }) {
-  const resolvedClientId = await resolveClientId({ clientId, reqId });
+const DUPLICATE_CANDIDATE_FIELDS = [
+  'reqId',
+  'candidates._id',
+  'candidates.firstName',
+  'candidates.lastName',
+  'candidates.email',
+  'candidates.mobileNumber',
+  'candidates.uploadedOn',
+  'candidates.date',
+].join(' ');
 
-  if (!resolvedClientId || !email || !mobileNumber) {
-    return { isDuplicate: false };
-  }
-
-  const sixMonthsAgo = new Date();
-  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-
+function findDuplicateMatch({
+  candidateDocs = [],
+  requirements = [],
+  email,
+  mobileNumber,
+  excludeCandidateId,
+  clientId,
+  sixMonthsAgo,
+}) {
   const normalizedEmail = normalizeEmail(email);
   const normalizedMobile = normalizeMobile(mobileNumber);
-
-  const candidateDocs = await CandidateModel.find().lean();
-  const requirementIds = [...new Set(candidateDocs.map((doc) => doc.reqId).filter(Boolean))];
-  const requirements = await NewRequirment.find({ _id: { $in: requirementIds } })
-    .select('clientId client')
-    .lean();
-
+  const resolvedClientId = clientId ? String(clientId) : '';
   const clientByReqId = new Map(
     requirements.map((req) => [req._id.toString(), req.clientId?.toString()])
   );
@@ -70,8 +74,40 @@ async function checkDuplicateCandidate({ email, mobileNumber, clientId, reqId, e
   return { isDuplicate: false };
 }
 
+async function checkDuplicateCandidate({ email, mobileNumber, clientId, reqId, excludeCandidateId }) {
+  const resolvedClientId = await resolveClientId({ clientId, reqId });
+
+  if (!resolvedClientId || !email || !mobileNumber) {
+    return { isDuplicate: false };
+  }
+
+  const sixMonthsAgo = new Date();
+  sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
+
+  const requirements = await NewRequirment.find({ clientId: resolvedClientId })
+    .select('_id clientId client')
+    .lean();
+  if (!requirements.length) return { isDuplicate: false };
+
+  const candidateDocs = await CandidateModel.find({
+    reqId: { $in: requirements.map((requirement) => requirement._id.toString()) },
+  }).select(DUPLICATE_CANDIDATE_FIELDS).lean();
+
+  return findDuplicateMatch({
+    candidateDocs,
+    requirements,
+    email,
+    mobileNumber,
+    excludeCandidateId,
+    clientId: resolvedClientId,
+    sixMonthsAgo,
+  });
+}
+
 module.exports = {
   checkDuplicateCandidate,
+  findDuplicateMatch,
   normalizeEmail,
   normalizeMobile,
+  DUPLICATE_CANDIDATE_FIELDS,
 };

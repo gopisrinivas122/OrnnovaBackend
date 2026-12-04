@@ -29,8 +29,30 @@ const { isValidObjectId } = require('../middleware/validateObjectId');
 const { buildCandidateReqIdValues } = require('../utils/requirementCandidateCounts');
 const { computeUploadDisplayState } = require('../utils/requirementUploadSettings.util');
 const { isUserAssignedToRequirement } = require('./requirementWorkflow.service');
-const { serializeCandidateStatusHistory } = require('../utils/statusRemarks');
-const { candidateMatchesSourceProfileName } = require('../utils/sourceProfileNameMatch');
+
+const ANALYTICS_REQUIREMENT_FIELDS = '_id regId client clientId role requirementtype numberOfPositions startDate';
+const ANALYTICS_CANDIDATE_FIELDS = [
+  'reqId',
+  'recruiterId',
+  'candidates._id',
+  'candidates.firstName',
+  'candidates.lastName',
+  'candidates.role',
+  'candidates.savedStatus',
+  'candidates.uploadedOn',
+  'candidates.date',
+  'candidates.interviewDate',
+  'candidates.interviewTime',
+  'candidates.recruiterName',
+  'candidates.recruiterId',
+  'candidates.offerInHand',
+  'candidates.email',
+  'candidates.mobileNumber',
+  'candidates.Status._id',
+  'candidates.Status.Status',
+  'candidates.Status.Date',
+].join(' ');
+const EMPLOYEE_SUMMARY_REQUIREMENT_FIELDS = '_id regId client clientId role startDate requirementtype uploadedDate assignedMembers numberOfPositions';
 
 function getActiveOpenRequirements(requirements = []) {
   return requirements.filter((req) => {
@@ -798,7 +820,7 @@ async function getRecruiterTlRequirementDetails({ startDate, endDate, employeeId
     })
       .select('_id EmployeeName UserType Status Team Requirements')
       .lean(),
-    CandidateModel.find().lean(),
+    CandidateModel.find().select(ANALYTICS_CANDIDATE_FIELDS).lean(),
   ]);
 
   const requirements = await enrichRequirementsWithClientNames(rawRequirements);
@@ -895,78 +917,9 @@ function buildDashboardDrillDown(requirements, rows, reqMap, { fromDate = '', to
   };
 }
 
-async function getAdminSourceProfiles({ fromDate = '', toDate = '', name = '' } = {}) {
-  const [users, candidateDocs, rawRequirements] = await Promise.all([
-    NewUser.find({ UserType: { $in: ['User', 'TeamLead'] } }).lean(),
-    CandidateModel.find().lean(),
-    NewRequirment.find().lean(),
-  ]);
-
-  const requirements = await enrichRequirementsWithClientNames(rawRequirements);
-  const reqMap = buildRequirementMap(requirements);
-
-  const rows = flattenUploadedCandidates(candidateDocs);
-  let scopedRows = (fromDate || toDate)
-    ? rows.filter((row) => isUploadedOnInRange(row.candidate.uploadedOn, fromDate, toDate))
-    : rows;
-
-  const nameQuery = String(name || '').trim();
-  if (nameQuery) {
-    scopedRows = scopedRows.filter((row) => candidateMatchesSourceProfileName(row.candidate, nameQuery));
-  }
-
-  const recruiterIdToCandidates = {};
-
-  scopedRows.forEach((row) => {
-    const serialized = serializeCandidateStatusHistory(row.candidate);
-    const recruiterIds = Array.isArray(serialized.recruiterId) && serialized.recruiterId.length
-      ? serialized.recruiterId.map(String)
-      : row.recruiterIds;
-
-    recruiterIds.forEach((recruiterId) => {
-      if (!recruiterId) return;
-      if (!recruiterIdToCandidates[recruiterId]) {
-        recruiterIdToCandidates[recruiterId] = [];
-      }
-      recruiterIdToCandidates[recruiterId].push({
-        ...serialized,
-        client: resolveClientNameForCandidateRow(row, reqMap),
-      });
-    });
-  });
-
-  const recruiterIds = Object.keys(recruiterIdToCandidates);
-  const userMap = buildUserMap(users);
-  const recruiters = recruiterIds
-    .map((recruiterId) => {
-      const recruiter = userMap.get(recruiterId);
-      if (!recruiter) return null;
-      return {
-        recruiter,
-        candidateCount: recruiterIdToCandidates[recruiterId].length,
-        candidates: recruiterIdToCandidates[recruiterId],
-      };
-    })
-    .filter(Boolean)
-    .sort((a, b) => (
-      (a.recruiter.EmployeeName || '').localeCompare(b.recruiter.EmployeeName || '')
-    ));
-
-  const uniqueCandidateIds = new Set();
-  scopedRows.forEach((row) => {
-    const id = row.candidate._id?.toString();
-    if (id) uniqueCandidateIds.add(id);
-  });
-
-  return {
-    status: 'Success',
-    recruiters,
-    total: uniqueCandidateIds.size,
-    period: {
-      fromDate: fromDate || null,
-      toDate: toDate || null,
-    },
-  };
+async function getAdminSourceProfiles(options = {}) {
+  const { listAdminSourceProfiles } = require('./sourceProfilesView.service');
+  return listAdminSourceProfiles(options);
 }
 
 async function getAdminAnalytics(filters = {}) {
@@ -976,9 +929,11 @@ async function getAdminAnalytics(filters = {}) {
   };
 
   const [rawRequirements, users, candidateDocs] = await Promise.all([
-    NewRequirment.find().lean(),
-    NewUser.find({ UserType: { $in: ['User', 'TeamLead'] } }).lean(),
-    CandidateModel.find().lean(),
+    NewRequirment.find().select(ANALYTICS_REQUIREMENT_FIELDS).lean(),
+    NewUser.find({ UserType: { $in: ['User', 'TeamLead'] } })
+      .select('_id EmployeeName UserType Team')
+      .lean(),
+    CandidateModel.find().select(ANALYTICS_CANDIDATE_FIELDS).lean(),
   ]);
 
   const requirements = await enrichRequirementsWithClientNames(rawRequirements);
@@ -1019,6 +974,9 @@ module.exports = {
   resolveClientNameForCandidateRow,
   formatRequirementDrillDownRow,
   formatCandidateDrillDownRow,
+  ANALYTICS_CANDIDATE_FIELDS,
+  ANALYTICS_REQUIREMENT_FIELDS,
+  EMPLOYEE_SUMMARY_REQUIREMENT_FIELDS,
   isAssignmentEligibleForPeriod,
   isCurrentUserRequirementEligibleForPeriod,
   hasAssignedMemberRecord,

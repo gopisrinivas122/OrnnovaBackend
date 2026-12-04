@@ -24,6 +24,7 @@ const {
   getRecruiterTlRequirementDetails,
   computeRequirementFunnel,
   flattenUploadedCandidates,
+  ANALYTICS_CANDIDATE_FIELDS,
 } = require('../services/adminAnalytics.service');
 const { getEmployeeWorkSummary } = require('../services/employeeWorkSummary.service');
 const {
@@ -33,6 +34,9 @@ const {
   countUnreadPersistedNotifications,
 } = require('../services/statusRemarkNotification.service');
 const { authorizeRoles } = require('../middleware/auth');
+const searchRateLimit = require('../middleware/searchRateLimit');
+const sourceProfilesViewRateLimit = require('../middleware/sourceProfilesViewRateLimit');
+const logger = require('../utils/logger');
 const { checkDuplicateCandidate } = require('../services/candidateDuplicate.service');
 const {
   getTodayMonitorForUser,
@@ -75,6 +79,11 @@ const { getPriorityProfileReminderStatus } = require('../utils/priorityProfileRe
 const {
   summarizeRequirementCandidates,
   buildCandidateReqIdValues,
+  indexCandidateDocsByReqId,
+  relatedCandidateDocsForRequirement,
+  buildAdminUploadedCandidatePipeline,
+  prepareAdminCandidateDocs,
+  attachRequirementCandidateCounts,
 } = require('../utils/requirementCandidateCounts');
 const {
   getRequirementCreatorId,
@@ -97,6 +106,7 @@ const {
   syncRequirementCandidateCount,
   enrichRequirementWorkflow,
   enrichRequirementsWorkflow,
+  loadRequirementWorkflowStats,
   canUserEditRequirement,
   canUserViewRequirement,
   getCreatedBy,
@@ -144,6 +154,11 @@ const {
   isActiveCandidate,
 } = require('../utils/candidateStatusMap');
 const { candidateOwnedByUser } = require('../utils/candidateOwnership.util');
+const { applyCandidateNameSearchFields } = require('../utils/sourceProfileNameMatch');
+const {
+  TEAM_COUNT_CANDIDATE_FIELDS,
+  summarizeTeamRequirementCounts,
+} = require('../services/teamRequirementsCount.service');
 
 module.exports = (app) => {
  app.get("/loggedinuserdata/:email", asyncHandler(async (req, res) => {
@@ -1087,6 +1102,7 @@ async function findCandidateDocsForRequirementKey(reqId) {
 async function appendCandidateForRecruiter(reqId, recruiterId, candidateData) {
     const normalizedRecruiterId = normalizeRecruiterId(recruiterId);
     candidateData.recruiterId = normalizeRecruiterId(candidateData.recruiterId || recruiterId);
+    applyCandidateNameSearchFields(candidateData);
 
     const validationDoc = new CandidateModel({
         reqId: String(reqId),
@@ -1682,8 +1698,12 @@ app.put('/candidates/:id', async (req, res) => {
             updateData.lwd = String(updateData.lwd ?? '').trim();
         }
 
-        // Update the candidate details
-        mainDoc.candidates[candidateIndex] = { ...mainDoc.candidates[candidateIndex]._doc, ...updateData };
+        const mergedCandidate = {
+            ...mainDoc.candidates[candidateIndex]._doc,
+            ...updateData,
+        };
+        applyCandidateNameSearchFields(mergedCandidate);
+        mainDoc.candidates[candidateIndex] = mergedCandidate;
 
         // Save the updated MainSchema document
         await mainDoc.save();
@@ -2040,93 +2060,34 @@ app.get('/getTeamRequirementsCount/:userId', async (req, res) => {
         const activeMembers = await NewUser.find({
             _id: { $in: teamMemberIds },
             ...activeUserFilter,
-        }).select('_id EmployeeName');
+        }).select('_id EmployeeName EmpCode Email');
         const activeMemberIds = activeMembers.map((member) => member._id.toString());
 
         if (activeMemberIds.length === 0) {
             return res.status(404).json({ status: "Error", msg: "No active team members associated with this user" });
         }
 
-        const teamRequirements = await CandidateModel.find({
-            recruiterId: { $in: activeMemberIds },
-            reqId : { $in: user.Requirements }
-        });
-       
+        const requirementIds = (user.Requirements || []).map((id) => id.toString());
+        const teamRequirements = requirementIds.length
+            ? await CandidateModel.find({
+                recruiterId: { $in: activeMemberIds },
+                reqId: { $in: requirementIds },
+            }).select(TEAM_COUNT_CANDIDATE_FIELDS)
+            : [];
 
         if (teamRequirements.length === 0) {
             return res.status(404).json({ status: "Error", msg: "No requirements found for user or team members" });
         }
 
-        // Step 4: Initialize counters and arrays to store data
-        let totalCandidatesCount = 0;
-        let todaysCandidatesCount = 0;
-        let totalCandidatesData = [];
-        let todaysCandidatesData = [];
-        let recruiterStats = []; // Array to hold stats for each recruiter
+        const report = summarizeTeamRequirementCounts(teamRequirements, activeMembers);
 
-        const today = new Date();
-        today.setHours(0, 0, 0, 0); // Set time to midnight for today's comparison
-
-        // Step 5: Iterate through each team member (recruiter)
-        for (const recruiterId of activeMemberIds) {
-            let recruiterTotalCandidates = 0;
-            let recruiterTodaysCandidates = 0;
-            let recruiterCandidatesData = [];
-            let recruiterTodaysData = [];
-
-            // Fetch recruiter details from NewUser schema
-            const recruiterDetails = await NewUser.findById(recruiterId);
-
-            if (!recruiterDetails) {
-                continue; // Skip if recruiter is not found
-            }
-
-            // Filter requirements for the current recruiter
-            const recruiterRequirements = teamRequirements.filter(req => req.recruiterId.toString() === recruiterId.toString());
-
-            // Process each requirement for the recruiter
-            recruiterRequirements.forEach(req => {
-                req.candidates.forEach(candidate => {
-                    // Only include candidates with savedStatus as "Uploaded"
-                    if (candidate.savedStatus === "Uploaded") {
-                        recruiterTotalCandidates++; // Increment recruiter's total candidates count
-                        totalCandidatesCount++; // Increment total for all recruiters
-                        recruiterCandidatesData.push(candidate); // Collect recruiter's candidate data
-                        totalCandidatesData.push(candidate); // Collect all candidate data
-
-                        // Check if candidate was uploaded today
-                        const uploadedOn = new Date(candidate.uploadedOn);
-                        if (uploadedOn >= today) {
-                            recruiterTodaysCandidates++; // Increment recruiter's today's candidates count
-                            todaysCandidatesCount++; // Increment today's total count
-                            recruiterTodaysData.push(candidate); // Collect recruiter's today's data
-                            todaysCandidatesData.push(candidate); // Collect today's total data
-                        }
-                    }
-                });
-            });
-
-            // Add this recruiter's stats to the recruiterStats array
-            recruiterStats.push({
-                recruiterId: recruiterDetails._id,
-                recruiterCode: recruiterDetails.EmpCode,
-                recruiterName: recruiterDetails.EmployeeName, // Add recruiter name
-                recruiterEmail: recruiterDetails.Email,       // Add recruiter email
-                totalCandidates: recruiterTotalCandidates,
-                todaysCandidates: recruiterTodaysCandidates,
-                totalCandidatesData: recruiterCandidatesData,  // Candidate data for this recruiter
-                todaysCandidatesData: recruiterTodaysData      // Today's candidate data for this recruiter
-            });
-        }
-
-        // Step 6: Send the response with total, today's counts, candidate data, and recruiter stats
         res.json({
             status: "Success",
-            totalCandidates: totalCandidatesCount,
-            todaysCandidates: todaysCandidatesCount,
-            totalCandidatesData: serializeCandidateList(totalCandidatesData),
-            todaysCandidatesData: serializeCandidateList(todaysCandidatesData),
-            recruiterStats: recruiterStats.map((item) => ({
+            totalCandidates: report.totalCandidatesCount,
+            todaysCandidates: report.todaysCandidatesCount,
+            totalCandidatesData: serializeCandidateList(report.totalCandidatesData),
+            todaysCandidatesData: serializeCandidateList(report.todaysCandidatesData),
+            recruiterStats: report.recruiterStats.map((item) => ({
                 ...item,
                 totalCandidatesData: serializeCandidateList(item.totalCandidatesData),
                 todaysCandidatesData: serializeCandidateList(item.todaysCandidatesData),
@@ -2226,27 +2187,19 @@ app.get('/getRequirementsCandidatesCount/:recruiterId/:userId', async (req, res)
             _id: { $in: reqIds } // Find requirements with matching _id in the reqIds
         });
 
-        // Step 6: For each requirement, calculate the candidate count based on the length of the candidates array
-        const requirementsWithCandidateCount = await Promise.all(requirements.map(async (req) => {
-            // Find the specific requirement in the recruiterData
-            const recruiterReq = recruiterRequirements.find(rReq => rReq._id.toString() === req._id.toString());
-
-            // Query the CandidateModel to find the number of candidates for each requirement and recruiter
-            const candidateData = await CandidateModel.findOne({
-                reqId: req._id,
-                recruiterId: recruiterId
-            });
-
-            // If candidate data exists, filter the candidates whose savedStatus is "Uploaded" and get the count
-            const uploadedCandidatesCount = candidateData && Array.isArray(candidateData.candidates)
-                ? candidateData.candidates.filter(candidate => candidate.savedStatus === "Uploaded").length
-                : 0;
-
-            return {
-                ...req.toObject(),
-                candidateCount: uploadedCandidatesCount
-            };
-        }));
+        // Step 6: One candidate read for every common requirement. findOne used the first
+        // matching document only, so later documents for the same reqId are not counted.
+        const requirementIds = requirements.map((requirement) => requirement._id);
+        const candidateDocs = requirementIds.length
+            ? await CandidateModel.find({
+                reqId: { $in: requirementIds },
+                recruiterId,
+            }).select('reqId candidates.savedStatus')
+            : [];
+        const requirementsWithCandidateCount = attachRequirementCandidateCounts(
+            requirements,
+            candidateDocs,
+        );
 
         // Step 7: Send the response with the matching requirements and candidate counts
         res.json({
@@ -2290,6 +2243,25 @@ app.get('/requirementDetailsWithAssignedUsers/:userId', async (req, res) => {
         const tomorrow = new Date(today);
         tomorrow.setUTCDate(today.getUTCDate() + 1); // Start of the next day
 
+        const requirementIdList = allRequirements.map((requirement) => requirement._id.toString());
+        const recruiterScope = [...new Set([
+            ...activeTeamIds.map((id) => id.toString()),
+            String(userId),
+        ])];
+        const [teamCandidateDocs, workflowStats] = await Promise.all([
+            CandidateModel.find({
+                reqId: { $in: requirementIdList },
+                recruiterId: { $in: recruiterScope },
+            }).select('candidates reqId recruiterId'),
+            loadRequirementWorkflowStats(allRequirements, String(userId)),
+        ]);
+        const docsByRequirementId = new Map();
+        teamCandidateDocs.forEach((doc) => {
+            const key = String(doc.reqId);
+            if (!docsByRequirementId.has(key)) docsByRequirementId.set(key, []);
+            docsByRequirementId.get(key).push(doc);
+        });
+
         // Step 5: Gather requirement details
         const requirementDetailsWithUsernames = await Promise.all(
             allRequirements.map(async (requirement) => {
@@ -2305,13 +2277,7 @@ app.get('/requirementDetailsWithAssignedUsers/:userId', async (req, res) => {
                 const usernamesForThisRequirement = assignedUsersForThisRequirement.map(user => user.EmployeeName);
                 const userCountForThisRequirement = assignedUsersForThisRequirement.length;
 
-                // Step 6: Get candidate details with savedStatus filter applied only where needed
-                const requirementWithCandidates = await CandidateModel.find({
-                    reqId: requirementId,
-                    recruiterId: {
-                        $in: [...activeTeamIds, userId]
-                    }
-                }).select('candidates reqId recruiterId');
+                const requirementWithCandidates = docsByRequirementId.get(requirementId.toString()) || [];
 
                 // All user candidates regardless of savedStatus
                 const totalUserCandidatesDetails = requirementWithCandidates ? requirementWithCandidates.flatMap(req =>
@@ -2357,8 +2323,14 @@ app.get('/requirementDetailsWithAssignedUsers/:userId', async (req, res) => {
                 // Combine today's user and team candidates
                 const combinedTodayCandidates = [...todayUserCandidates, ...todayTeamCandidates];
 
-                // Step 9: Return the details
-                const enrichedRequirement = await enrichRequirementWorkflow(requirement, user);
+                const workflowStat = workflowStats.get(requirementId.toString()) || {
+                    candidateCount: 0,
+                    positionLimitReached: false,
+                };
+                const enrichedRequirement = await enrichRequirementWorkflow(requirement, user, {
+                    candidateCount: workflowStat.candidateCount,
+                    positionLimitReached: workflowStat.positionLimitReached,
+                });
 
                 return {
                     requirementDetails: enrichedRequirement,
@@ -2696,27 +2668,34 @@ app.post('/api/candidates/:candidateId/status/:statusEntryId/remarks', asyncHand
 // Requirments in Admin 
 app.get('/admingetrequirements', async (req, res) => {
     try {
-        const [requirements, allUsers, allCandidateDocs] = await Promise.all([
-            NewRequirment.find(),
-            NewUser.find(),
-            CandidateModel.find(),
+        const requirements = await NewRequirment.find();
+        const creatorIds = [...new Set(
+            requirements
+                .map((requirement) => getRequirementCreatorId(requirement))
+                .filter((id) => id && isValidObjectId(id))
+        )];
+        const userFilter = creatorIds.length
+            ? { $or: [{ 'Requirements.0': { $exists: true } }, { _id: { $in: creatorIds } }] }
+            : { 'Requirements.0': { $exists: true } };
+
+        const [allUsers, allCandidateDocs] = await Promise.all([
+            NewUser.find(userFilter).select('-Password -token -verifytoken'),
+            CandidateModel.aggregate(buildAdminUploadedCandidatePipeline()),
         ]);
+        const candidateDocs = prepareAdminCandidateDocs(allCandidateDocs);
+        const candidateDocsByReqId = indexCandidateDocsByReqId(candidateDocs);
 
         const requirementsWithClientNames = await enrichRequirementsWithClientNames(requirements);
         const creatorInfoMap = buildCreatorInfoMap(allUsers);
 
         const enrichedRequirements = requirementsWithClientNames.map((requirement) => {
-            const clientId = requirement.clientId;
             const reqId = requirement._id.toString();
 
             const users = allUsers.filter((user) =>
                 (user.Requirements || []).some((id) => id.toString() === reqId)
             );
 
-            const reqIdValues = buildCandidateReqIdValues(reqId, requirement);
-            const relatedDocuments = allCandidateDocs.filter((doc) =>
-                reqIdValues.includes(String(doc?.reqId || '').trim())
-            );
+            const relatedDocuments = relatedCandidateDocsForRequirement(requirement, candidateDocsByReqId);
             const candidateSummary = summarizeRequirementCandidates(relatedDocuments);
             const creatorId = getRequirementCreatorId(requirement);
             const creatorInfo = creatorInfoMap[creatorId] || { name: '—', userType: '' };
@@ -2845,41 +2824,99 @@ app.get('/api/admin/analytics', asyncHandler(async (req, res) => {
     res.json(data);
 }));
 
-app.get('/api/admin/source-profiles', authorizeRoles('Admin'), asyncHandler(async (req, res) => {
-    const { from, to } = req.query;
-    const data = await getAdminSourceProfiles({
-        fromDate: from || '',
-        toDate: to || '',
-    });
-    res.json(data);
+app.get('/api/admin/source-profiles', authorizeRoles('Admin'), sourceProfilesViewRateLimit, asyncHandler(async (req, res) => {
+    try {
+        const data = await getAdminSourceProfiles({
+            actorId: req.user?.id,
+            actorRole: req.user?.role,
+            fromDate: req.query.from || '',
+            toDate: req.query.to || '',
+            name: req.query.name || '',
+            status: req.query.status || '',
+            page: req.query.page,
+            limit: req.query.limit,
+        });
+
+        if (data.status === 'Error') {
+            logger.warn('Admin source profiles rejected', {
+                actorId: req.user?.id || null,
+                role: req.user?.role || null,
+                statusCode: data.statusCode || 400,
+            });
+            return res.status(data.statusCode || 400).json(data);
+        }
+
+        return res.json(data);
+    } catch (err) {
+        logger.error('Admin source profiles failed', {
+            actorId: req.user?.id || null,
+            role: req.user?.role || null,
+        });
+        return res.status(500).json({ status: 'Failed', msg: 'Internal Server Error' });
+    }
 }));
 
-app.get('/api/teamlead/source-profiles', authorizeRoles('TeamLead'), asyncHandler(async (req, res) => {
-    const data = await listTeamLeadSourceProfiles({
-        actorId: req.user?.id,
-        fromDate: req.query.from || '',
-        toDate: req.query.to || '',
-    });
+app.get('/api/teamlead/source-profiles', authorizeRoles('TeamLead'), sourceProfilesViewRateLimit, asyncHandler(async (req, res) => {
+    try {
+        const data = await listTeamLeadSourceProfiles({
+            actorId: req.user?.id,
+            actorRole: req.user?.role,
+            fromDate: req.query.from || '',
+            toDate: req.query.to || '',
+            name: req.query.name || '',
+            status: req.query.status || '',
+            page: req.query.page,
+            limit: req.query.limit,
+        });
 
-    if (data.status === 'Error') {
-        return res.status(data.statusCode || 400).json(data);
+        if (data.status === 'Error') {
+            logger.warn('Team lead source profiles rejected', {
+                actorId: req.user?.id || null,
+                role: req.user?.role || null,
+                statusCode: data.statusCode || 400,
+            });
+            return res.status(data.statusCode || 400).json(data);
+        }
+
+        return res.json(data);
+    } catch (err) {
+        logger.error('Team lead source profiles failed', {
+            actorId: req.user?.id || null,
+            role: req.user?.role || null,
+        });
+        return res.status(500).json({ status: 'Failed', msg: 'Internal Server Error' });
     }
-
-    res.json(data);
 }));
 
-app.get('/api/source-profiles/search', authorizeRoles('Admin', 'TeamLead'), asyncHandler(async (req, res) => {
-    const data = await searchDashboardSourceProfiles({
-        actorId: req.user?.id,
-        actorRole: req.user?.role,
-        name: req.query.q || req.query.name || '',
-    });
+app.get('/api/source-profiles/search', authorizeRoles('Admin', 'TeamLead'), searchRateLimit, asyncHandler(async (req, res) => {
+    try {
+        const data = await searchDashboardSourceProfiles({
+            actorId: req.user?.id,
+            actorRole: req.user?.role,
+            name: req.query.q || req.query.name || '',
+            page: req.query.page,
+            limit: req.query.limit,
+        });
 
-    if (data.status === 'Error') {
-        return res.status(data.statusCode || 400).json(data);
+        if (data.status === 'Error') {
+            logger.warn('Source profile search rejected', {
+                actorId: req.user?.id || null,
+                role: req.user?.role || null,
+                statusCode: data.statusCode || 400,
+                msg: data.msg,
+            });
+            return res.status(data.statusCode || 400).json(data);
+        }
+
+        return res.json(data);
+    } catch (err) {
+        logger.error('Source profile search failed', {
+            actorId: req.user?.id || null,
+            role: req.user?.role || null,
+            message: err.message,
+        });
+        throw err;
     }
-
-    res.json(data);
 }));
 
 app.get('/api/admin/recruiter-tl-requirement-details', authorizeRoles('Admin'), asyncHandler(async (req, res) => {
@@ -2917,15 +2954,29 @@ app.get('/api/admin/employee-work-summary', authorizeRoles('Admin'), asyncHandle
 
 app.get('/api/admin/requirements/:id/funnel', asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const [requirements, candidateDocs, users] = await Promise.all([
-        NewRequirment.find().lean(),
-        CandidateModel.find().lean(),
-        NewUser.find({ UserType: { $in: ['User', 'TeamLead'] } }).lean(),
-    ]);
+    const requirement = await NewRequirment.findById(id)
+        .select('_id regId client role numberOfPositions')
+        .lean();
+    if (!requirement) {
+        return res.status(404).json({ status: 'Error', msg: 'Requirement not found' });
+    }
 
+    const candidateDocs = await CandidateModel.find({ reqId: String(id) })
+        .select(ANALYTICS_CANDIDATE_FIELDS)
+        .lean();
     const rows = flattenUploadedCandidates(candidateDocs);
+    const nameIds = [...new Set(rows
+        .filter((row) => !row.candidate?.recruiterName && row.recruiterIds?.[0])
+        .map((row) => String(row.recruiterIds[0]))
+        .filter((recruiterId) => isValidObjectId(recruiterId)))];
+    const users = nameIds.length
+        ? await NewUser.find({
+            _id: { $in: nameIds },
+            UserType: { $in: ['User', 'TeamLead'] },
+        }).select('_id EmployeeName').lean()
+        : [];
     const userMap = new Map(users.map((user) => [user._id.toString(), user]));
-    const funnel = computeRequirementFunnel(id, requirements, rows, userMap);
+    const funnel = computeRequirementFunnel(id, [requirement], rows, userMap);
 
     if (!funnel) {
         return res.status(404).json({ status: 'Error', msg: 'Requirement not found' });
@@ -2947,15 +2998,27 @@ app.get('/api/requirements/:id/summary', asyncHandler(async (req, res) => {
         return res.status(404).json({ status: 'Error', msg: 'Requirement not found' });
     }
 
-    const [candidateDocs, users] = await Promise.all([
-        CandidateModel.find({ reqId: id }).lean(),
-        NewUser.find({ UserType: { $in: ['User', 'TeamLead'] } }).lean(),
-    ]);
-
+    const candidateDocs = await CandidateModel.find({ reqId: String(id) })
+        .select(ANALYTICS_CANDIDATE_FIELDS)
+        .lean();
     const rows = flattenUploadedCandidates(candidateDocs);
+    const nameIds = [...new Set(rows
+        .filter((row) => !row.candidate?.recruiterName && row.recruiterIds?.[0])
+        .map((row) => String(row.recruiterIds[0]))
+        .filter((recruiterId) => isValidObjectId(recruiterId)))];
+    if (requirement.uploadedBy && isValidObjectId(requirement.uploadedBy)) {
+        nameIds.push(String(requirement.uploadedBy));
+    }
+    const users = nameIds.length
+        ? await NewUser.find({
+            _id: { $in: [...new Set(nameIds)] },
+            UserType: { $in: ['User', 'TeamLead'] },
+        }).select('_id EmployeeName').lean()
+        : [];
+
     const userMap = new Map(users.map((user) => [user._id.toString(), user]));
     const funnel = computeRequirementFunnel(id, [requirement], rows, userMap);
-    const recruiterName = users.find((u) => u._id.toString() === requirement.uploadedBy)?.EmployeeName || '—';
+    const recruiterName = users.find((u) => u._id.toString() === String(requirement.uploadedBy))?.EmployeeName || '—';
 
     res.json({
         status: 'Success',

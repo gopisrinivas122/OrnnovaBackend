@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { applyCandidateNameSearchFields } = require('../utils/sourceProfileNameMatch');
 
 const AssessmentSchema = new mongoose.Schema({
   assessment: { type: String, required: true },
@@ -10,6 +11,8 @@ const CandidateSchema = new mongoose.Schema({
   date: { type: Date, default: Date.now },
   firstName: { type: String, required: true },
   lastName: { type: String, required: true },
+  searchName: { type: String, default: '' },
+  nameTokens: { type: [String], default: [] },
   dob: { type: Date },
   mobileNumber: { type: String, required: true },
   email: { type: String, required: true },
@@ -57,6 +60,10 @@ const CandidateSchema = new mongoose.Schema({
   rejectionReason: { type: String },
 });
 
+CandidateSchema.pre('validate', function stampCandidateNameSearch() {
+  applyCandidateNameSearchFields(this);
+});
+
 const MainSchema = new mongoose.Schema({
   reqId: { type: String, required: true },
   recruiterId: [{ type: String, required: true }],
@@ -66,6 +73,28 @@ const MainSchema = new mongoose.Schema({
 MainSchema.index({ reqId: 1 });
 MainSchema.index({ recruiterId: 1 });
 MainSchema.index({ reqId: 1, recruiterId: 1 });
+MainSchema.index({ 'candidates.firstName': 1 }, { name: 'candidates_firstName' });
+MainSchema.index({ 'candidates.lastName': 1 }, { name: 'candidates_lastName' });
+MainSchema.index(
+  { 'candidates.nameTokens': 1 },
+  { name: 'candidates_nameTokens', background: true },
+);
+
+MainSchema.pre('save', function stampEmbeddedCandidateNames(next) {
+  (this.candidates || []).forEach((candidate) => {
+    applyCandidateNameSearchFields(candidate);
+  });
+  next();
+});
+MainSchema.index({ 'candidates.uploadedOn': 1 }, { name: 'candidates_uploadedOn' });
+MainSchema.index(
+  { 'candidates.savedStatus': 1, 'candidates.uploadedOn': 1 },
+  { name: 'candidates_savedStatus_uploadedOn' },
+);
+MainSchema.index(
+  { reqId: 1, 'candidates.uploadedOn': 1 },
+  { name: 'reqId_candidates_uploadedOn' },
+);
 
 const CandidateModel = mongoose.model('Candidate', MainSchema);
 

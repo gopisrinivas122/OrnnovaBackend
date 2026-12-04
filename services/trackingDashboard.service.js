@@ -5,7 +5,9 @@ const CandidateModel = require('../models/Candidate');
 const {
   flattenUploadedCandidates,
   buildRequirementMap,
+  ANALYTICS_CANDIDATE_FIELDS,
 } = require('./adminAnalytics.service');
+const { isValidObjectId } = require('../middleware/validateObjectId');
 const { getLatestStatus, isRejectedStatus } = require('../utils/candidateStatusMap');
 const { getExcludedRequirementIdSet } = require('../utils/teamLeadRequirements');
 const {
@@ -147,15 +149,60 @@ function formatCandidateRow(row, reqMap, userMap) {
   };
 }
 
-async function loadTrackingContext(viewerUserId, filters = {}) {
-  const [rawRequirements, users, candidateDocs, viewer] = await Promise.all([
-    NewRequirment.find().lean(),
-    NewUser.find().lean(),
-    CandidateModel.find().lean(),
-    NewUser.findById(viewerUserId).lean(),
-  ]);
+const TRACKING_REQUIREMENT_FIELDS = '_id client clientId role regId';
+const TRACKING_USER_FIELDS = '_id EmployeeName UserType Team Clients Requirements excludedRequirements';
 
-  const requirements = await enrichRequirementsWithClientNames(rawRequirements);
+function buildTrackingRequirementFilter(viewer, teamLeadUser) {
+  if (!viewer) return null;
+
+  if (viewer.UserType === 'Admin') {
+    if (!teamLeadUser) return {};
+    const clientIds = (teamLeadUser.Clients || []).map(String).filter(Boolean);
+    const assignedIds = (teamLeadUser.Requirements || []).map(String).filter(Boolean);
+    const excludedIds = [...getExcludedRequirementIdSet(teamLeadUser)];
+    const or = [];
+    if (clientIds.length) or.push({ clientId: { $in: clientIds } });
+    if (assignedIds.length) or.push({ _id: { $in: assignedIds } });
+    if (!or.length) return null;
+    const filter = { $or: or };
+    if (excludedIds.length) filter._id = { $nin: excludedIds };
+    return filter;
+  }
+
+  if (viewer.UserType === 'TeamLead') {
+    const clientIds = (viewer.Clients || []).map(String).filter(Boolean);
+    const assignedIds = (viewer.Requirements || []).map(String).filter(Boolean);
+    const excludedIds = [...getExcludedRequirementIdSet(viewer)];
+    const or = [];
+    if (clientIds.length) or.push({ clientId: { $in: clientIds } });
+    if (assignedIds.length) or.push({ _id: { $in: assignedIds } });
+    if (!or.length) return null;
+    const filter = { $or: or };
+    if (excludedIds.length) filter._id = { $nin: excludedIds };
+    return filter;
+  }
+
+  const assignedIds = (viewer.Requirements || []).map(String).filter(Boolean);
+  return assignedIds.length ? { _id: { $in: assignedIds } } : null;
+}
+
+async function loadTrackingContext(viewerUserId, filters = {}) {
+  if (!viewerUserId || !isValidObjectId(viewerUserId)) {
+    return { error: 'User not found' };
+  }
+
+  const extraUserIds = [viewerUserId, filters.teamLeadId, filters.recruiterId]
+    .filter((id) => id && isValidObjectId(id));
+
+  const [users, viewer] = await Promise.all([
+    NewUser.find({
+      $or: [
+        { _id: { $in: extraUserIds } },
+        { UserType: { $in: ['User', 'TeamLead'] } },
+      ],
+    }).select(TRACKING_USER_FIELDS).lean(),
+    NewUser.findById(viewerUserId).select(TRACKING_USER_FIELDS).lean(),
+  ]);
 
   if (!viewer) {
     return { error: 'User not found' };
@@ -166,13 +213,31 @@ async function loadTrackingContext(viewerUserId, filters = {}) {
     teamLeadUser = users.find((user) => user._id.toString() === filters.teamLeadId) || null;
   }
 
-  const rows = flattenUploadedCandidates(candidateDocs);
-  const reqMap = buildRequirementMap(requirements);
-  const userMap = buildUserMap(users);
+  const requirementFilter = buildTrackingRequirementFilter(viewer, teamLeadUser);
+  const rawRequirements = requirementFilter
+    ? await NewRequirment.find(requirementFilter).select(TRACKING_REQUIREMENT_FIELDS).lean()
+    : [];
+  const requirements = await enrichRequirementsWithClientNames(rawRequirements);
   const scope = buildViewerScope(viewer, requirements, {
     ...filters,
     teamLeadUser,
   });
+
+  const requirementIds = [...scope.requirementIds];
+  let candidateDocs = [];
+  if (requirementIds.length) {
+    const candidateFilter = { reqId: { $in: requirementIds } };
+    if (scope.recruiterIds) {
+      candidateFilter.recruiterId = { $in: [...scope.recruiterIds] };
+    }
+    candidateDocs = await CandidateModel.find(candidateFilter)
+      .select(ANALYTICS_CANDIDATE_FIELDS)
+      .lean();
+  }
+
+  const rows = flattenUploadedCandidates(candidateDocs);
+  const reqMap = buildRequirementMap(requirements);
+  const userMap = buildUserMap(users);
 
   const scopedRows = rows.filter((row) => {
     if (!rowInScope(row, scope)) return false;

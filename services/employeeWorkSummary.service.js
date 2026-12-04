@@ -10,6 +10,8 @@ const {
   isDateInRange,
   formatRequirementDrillDownRow,
   formatCandidateDrillDownRow,
+  ANALYTICS_CANDIDATE_FIELDS,
+  EMPLOYEE_SUMMARY_REQUIREMENT_FIELDS,
   isAssignmentEligibleForPeriod,
   isCurrentUserRequirementEligibleForPeriod,
   hasAssignedMemberRecord,
@@ -256,14 +258,14 @@ async function getEmployeeWorkSummary({ startDate, endDate, employeeId, metric }
   }
 
   const [rawRequirements, users, candidateDocs] = await Promise.all([
-    NewRequirment.find().lean(),
+    NewRequirment.find().select(EMPLOYEE_SUMMARY_REQUIREMENT_FIELDS).lean(),
     NewUser.find({
       UserType: { $in: ['User', 'TeamLead'] },
       ...activeUserFilter,
     })
       .select('_id EmployeeName UserType Status Requirements')
       .lean(),
-    CandidateModel.find().lean(),
+    CandidateModel.find().select(ANALYTICS_CANDIDATE_FIELDS).lean(),
   ]);
 
   const requirements = await enrichRequirementsWithClientNames(rawRequirements);

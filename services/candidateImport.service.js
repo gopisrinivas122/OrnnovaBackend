@@ -1,6 +1,7 @@
 const NewRequirment = require('../models/Requirement');
 const NewUser = require('../models/User');
 const CandidateModel = require('../models/Candidate');
+const { applyCandidateNameSearchFields } = require('../utils/sourceProfileNameMatch');
 const { isValidObjectId } = require('../middleware/validateObjectId');
 const { normalizeEmail, normalizeMobile } = require('./candidateDuplicate.service');
 const {
@@ -210,6 +211,7 @@ async function importCandidates(rows = []) {
         recruiterName,
         uploadedOn: new Date(),
       };
+      applyCandidateNameSearchFields(candidateData);
 
       let existingCandidate = await CandidateModel.findOne({
         reqId: resolvedReqId,

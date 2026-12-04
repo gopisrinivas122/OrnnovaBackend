@@ -14,6 +14,7 @@ const {
 const { computeTodayMonitorPayload } = require('./todayMonitor.service');
 const { isSameISTDay } = require('../utils/istDate');
 const { getExcludedRequirementIdSet } = require('../utils/teamLeadRequirements');
+const { isValidObjectId } = require('../middleware/validateObjectId');
 const {
   listPersistedNotificationsForUser,
   countUnreadPersistedNotifications,
@@ -207,20 +208,109 @@ function computeNotifications(rows, reqMap, userMap, scope, user) {
   return notifications.slice(0, 8);
 }
 
-async function loadWorkflowData() {
-  const [rawRequirements, users, candidateDocs] = await Promise.all([
-    NewRequirment.find().lean(),
-    NewUser.find().lean(),
-    CandidateModel.find().lean(),
-  ]);
+const WORKFLOW_REQUIREMENT_FIELDS = '_id client clientId role regId requirementtype';
+const WORKFLOW_CANDIDATE_FIELDS = [
+  'reqId',
+  'recruiterId',
+  'candidates._id',
+  'candidates.firstName',
+  'candidates.lastName',
+  'candidates.recruiterName',
+  'candidates.role',
+  'candidates.interviewDate',
+  'candidates.interviewTime',
+  'candidates.uploadedOn',
+  'candidates.date',
+  'candidates.savedStatus',
+  'candidates.Status.Status',
+  'candidates.Status.Date',
+].join(' ');
+const WORKFLOW_USER_FIELDS = '_id UserType Clients Requirements Team excludedRequirements EmployeeName';
 
+function buildWorkflowReadPlan(user) {
+  if (!user) return null;
+  const userId = user._id.toString();
+
+  if (user.UserType === 'Admin') {
+    return { requirementFilter: {}, candidateRecruiterIds: null };
+  }
+
+  if (user.UserType === 'TeamLead') {
+    const clientIds = (user.Clients || []).map(String).filter(Boolean);
+    const assignedIds = (user.Requirements || []).map(String).filter(Boolean);
+    const excludedIds = [...getExcludedRequirementIdSet(user)];
+    const or = [];
+    if (clientIds.length) or.push({ clientId: { $in: clientIds } });
+    if (assignedIds.length) or.push({ _id: { $in: assignedIds } });
+    const candidateRecruiterIds = [userId, ...(user.Team || []).map(String)];
+    if (!or.length) return { requirementFilter: null, candidateRecruiterIds };
+    const requirementFilter = { $or: or };
+    if (excludedIds.length) requirementFilter._id = { $nin: excludedIds };
+    return { requirementFilter, candidateRecruiterIds };
+  }
+
+  const assignedIds = (user.Requirements || []).map(String).filter(Boolean);
+  return {
+    requirementFilter: assignedIds.length ? { _id: { $in: assignedIds } } : null,
+    candidateRecruiterIds: [userId],
+  };
+}
+
+function buildWorkflowCandidateFilter(requirementIds, recruiterIds) {
+  const ids = [...requirementIds].map(String).filter(Boolean);
+  if (!ids.length) return null;
+  const filter = { reqId: { $in: ids } };
+  if (Array.isArray(recruiterIds)) {
+    filter.recruiterId = { $in: recruiterIds.map(String) };
+  }
+  return filter;
+}
+
+function collectRecruiterIdsForNameLookup(rows = []) {
+  const ids = new Set();
+  rows.forEach((row) => {
+    if (row.candidate?.recruiterName) return;
+    const recruiterId = row.recruiterIds?.[0];
+    if (recruiterId) ids.add(String(recruiterId));
+  });
+  return [...ids];
+}
+
+async function loadWorkflowDataForUser(userId) {
+  if (!userId || !isValidObjectId(userId)) return null;
+
+  const user = await NewUser.findById(userId).select(WORKFLOW_USER_FIELDS).lean();
+  if (!user) return null;
+
+  const plan = buildWorkflowReadPlan(user);
+  const rawRequirements = plan.requirementFilter
+    ? await NewRequirment.find(plan.requirementFilter).select(WORKFLOW_REQUIREMENT_FIELDS).lean()
+    : [];
   const requirements = await enrichRequirementsWithClientNames(rawRequirements);
-
+  const scope = buildScope(user, requirements);
+  const candidateFilter = buildWorkflowCandidateFilter(scope.requirementIds, scope.recruiterIds);
+  const candidateDocs = candidateFilter
+    ? await CandidateModel.find(candidateFilter).select(WORKFLOW_CANDIDATE_FIELDS).lean()
+    : [];
   const rows = flattenUploadedCandidates(candidateDocs);
-  const reqMap = buildRequirementMap(requirements);
-  const userMap = buildUserMap(users);
 
-  return { requirements, users, rows, reqMap, userMap };
+  const knownUserId = user._id.toString();
+  const lookupIds = collectRecruiterIdsForNameLookup(rows).filter(
+    (id) => id !== knownUserId && isValidObjectId(id)
+  );
+  const extraUsers = lookupIds.length
+    ? await NewUser.find({ _id: { $in: lookupIds } }).select('_id EmployeeName').lean()
+    : [];
+  const users = [user, ...extraUsers];
+
+  return {
+    requirements,
+    users,
+    rows,
+    reqMap: buildRequirementMap(requirements),
+    userMap: buildUserMap(users),
+    user,
+  };
 }
 
 function isInDateRange(value, fromDate, toDate) {
@@ -321,11 +411,11 @@ function computeRecruiterWorkLog(rows, reqMap, userMap, scope, fromDate, toDate)
 }
 
 async function getRecruiterWorkLogForUser(userId, fromDate, toDate) {
-  const { requirements, users, rows, reqMap, userMap } = await loadWorkflowData();
-  const user = users.find((item) => item._id.toString() === userId);
-  if (!user) {
+  const loaded = await loadWorkflowDataForUser(userId);
+  if (!loaded) {
     return { status: 'Error', msg: 'User not found', profiles: [], requirements: [], summary: {} };
   }
+  const { requirements, rows, reqMap, userMap, user } = loaded;
 
   const scope = buildScope(user, requirements);
   const workLog = computeRecruiterWorkLog(rows, reqMap, userMap, scope, fromDate, toDate);
@@ -341,11 +431,11 @@ async function getRecruiterWorkLogForUser(userId, fromDate, toDate) {
 }
 
 async function getTodayMonitorForUser(userId) {
-  const { requirements, users, rows, reqMap, userMap } = await loadWorkflowData();
-  const user = users.find((item) => item._id.toString() === userId);
-  if (!user) {
+  const loaded = await loadWorkflowDataForUser(userId);
+  if (!loaded) {
     return { status: 'Error', msg: 'User not found', items: [], summary: {} };
   }
+  const { requirements, rows, reqMap, userMap, user } = loaded;
 
   const scope = buildScope(user, requirements);
   const monitorPayload = computeTodayMonitorPayload(
@@ -369,11 +459,11 @@ async function getTodayMonitorForUser(userId) {
 }
 
 async function getUpcomingInterviewsForUser(userId, days = 7) {
-  const { requirements, users, rows, reqMap, userMap } = await loadWorkflowData();
-  const user = users.find((item) => item._id.toString() === userId);
-  if (!user) {
+  const loaded = await loadWorkflowDataForUser(userId);
+  if (!loaded) {
     return { status: 'Error', msg: 'User not found', interviews: [] };
   }
+  const { requirements, rows, reqMap, userMap, user } = loaded;
 
   const scope = buildScope(user, requirements);
   const interviews = computeUpcomingInterviewsList(rows, reqMap, userMap, scope, days);
@@ -389,11 +479,11 @@ async function getUpcomingInterviewsForUser(userId, days = 7) {
 }
 
 async function getNotificationsForUser(userId) {
-  const { requirements, users, rows, reqMap, userMap } = await loadWorkflowData();
-  const user = users.find((item) => item._id.toString() === userId);
-  if (!user) {
+  const loaded = await loadWorkflowDataForUser(userId);
+  if (!loaded) {
     return { status: 'Error', msg: 'User not found', notifications: [], unreadCount: 0 };
   }
+  const { requirements, rows, reqMap, userMap, user } = loaded;
 
   const scope = buildScope(user, requirements);
   const computedNotifications = computeNotifications(rows, reqMap, userMap, scope, user);
@@ -425,4 +515,9 @@ module.exports = {
   getUpcomingInterviewsForUser,
   getNotificationsForUser,
   formatInterviewLabel,
+  WORKFLOW_REQUIREMENT_FIELDS,
+  WORKFLOW_CANDIDATE_FIELDS,
+  buildWorkflowReadPlan,
+  buildWorkflowCandidateFilter,
+  collectRecruiterIdsForNameLookup,
 };
