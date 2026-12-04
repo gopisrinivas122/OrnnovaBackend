@@ -8,10 +8,19 @@ node_modules/
 .env.development
 .env.production
 .env.*
+!.env.example
 
-# Logs
+# Uploaded and local data
+uploads/
+backups/
+private-offer-documents/
+
+# Logs and temporary files
 logs
 *.log
+*.tmp
+tmp/
+temp/
 
 # OS files
 .DS_Store
@@ -20,10 +29,11 @@ Thumbs.db
 # Build folders
 dist/
 build/
-
+uploads/
 # IDE
 .vscode/
 .idea/
 
 # Cache
 .cache/
+
